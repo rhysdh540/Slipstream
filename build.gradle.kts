@@ -7,7 +7,7 @@ plugins {
 
 allprojects {
     group = "dev.rdh"
-    version = "0.1.0"
+    version = "0.2.0"
     repositories {
         mavenCentral()
         maven("https://maven.fabricmc.net/")
@@ -49,19 +49,30 @@ publishMods {
     }
 
     gradle.projectsEvaluated {
-        val builds = project(":b3d").subprojects + project(":ornithe")
+        val builds = project(":b3d").subprojects + project(":ornithe") + project(":forge1710")
+        fun jarOf(p: Project) = when (p.name) {
+            "ornithe" -> p.tasks.named<AbstractArchiveTask>("remapJar")
+            "forge1710" -> p.tasks.named<AbstractArchiveTask>("reobfJar")
+            else -> p.jarOutputTask
+        }
         for (build in builds) {
             val ornithe = build.name == "ornithe"
-            val minecraft = if (ornithe) providers.gradleProperty("ornithe_minecraft").getOrElse("1.8.9")
-                else build.prop("minecraft_version")
-            val loader = if (ornithe) "ornithe" else build.prop("platform")
-            val jar = if (ornithe) build.tasks.named<AbstractArchiveTask>("remapJar")
-                else build.jarOutputTask
+            val minecraft = when (build.name) {
+                "ornithe" -> providers.gradleProperty("ornithe_minecraft").getOrElse("1.8.9")
+                "forge1710" -> "1.7.10"
+                else -> build.prop("minecraft_version")
+            }
+            val loader = when (build.name) {
+                "ornithe" -> "ornithe"
+                "forge1710" -> "forge"
+                else -> build.prop("platform")
+            }
+            val jar = jarOf(build)
             val (minimum, maximum) = when {
                 ornithe -> "1.6.4" to "1.12.2"
+                loader == "forge" -> minecraft to minecraft
                 build.unobfuscated -> "26.1" to "latestRelease"
                 minecraft == "1.21.11" -> "1.21.5" to "1.21.11"
-                loader == "forge" -> minecraft to minecraft
                 loader == "neoforge" -> "1.21" to "1.21.4"
                 else -> "1.19" to "1.21.4"
             }
@@ -100,11 +111,8 @@ publishMods {
             commitish.set(providers.environmentVariable("GITHUB_SHA").orElse("main"))
             tagName.set("v${project.version}")
             displayName.set(project.version.toString())
-            file.set(builds.first().let { build ->
-                if (build.name == "ornithe") build.tasks.named<AbstractArchiveTask>("remapJar")
-                else build.jarOutputTask
-            }.flatMap { it.archiveFile })
-            builds.drop(1).forEach { additionalFile(it) }
+            file.set(jarOf(builds.first()).flatMap { it.archiveFile })
+            builds.drop(1).forEach { additionalFiles.from(jarOf(it).flatMap { it.archiveFile }) }
         }
     }
 }
