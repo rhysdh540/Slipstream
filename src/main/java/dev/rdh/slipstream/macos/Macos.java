@@ -26,11 +26,13 @@ import static org.lwjgl.system.macosx.ObjCRuntime.*;
 public final class Macos {
     private static final SharedLibrary SURFACE = framework("IOSurface");
     private static final SharedLibrary OPENGL = framework("OpenGL");
+    private static final SharedLibrary QUARTZ = framework("QuartzCore");
     private static final SharedLibrary DISPATCH = Library.loadNative(Macos.class, "slipstream", "/usr/lib/system/libdispatch.dylib");
     private static final SharedLibrary SYSTEM = Library.loadNative(Macos.class, "slipstream", "/usr/lib/libSystem.B.dylib");
     static final long SEND = getLibrary().getFunctionAddress("objc_msgSend");
     // the JIT folds this, so MacosHud is never loaded at all unless someone asks for the overlay
     static final boolean HUD = System.getenv("MTL_HUD_ENABLED") != null;
+    // private CALayer SPI
     static final boolean CONTENTS_OPAQUE = invokePPPZ(objc_getClass("CALayer"), sel_getUid("instancesRespondToSelector:"), sel_getUid("setContentsOpaque:"), SEND);
     private static final long CREATE = symbol(SURFACE, "IOSurfaceCreate");
     private static final long IN_USE = symbol(SURFACE, "IOSurfaceIsInUse");
@@ -39,6 +41,22 @@ public final class Macos {
     private static final long MAIN_THREAD = symbol(SYSTEM, "pthread_main_np");
     private static final long MAIN_QUEUE = symbol(DISPATCH, "_dispatch_main_q");
     private static final long SYNC = symbol(DISPATCH, "dispatch_sync_f");
+    // private QuartzCore CAImageQueue API
+    private static final long IQ_CREATE = symbol(QUARTZ, "CAImageQueueCreate");
+    private static final long IQ_SET_FLAGS = symbol(QUARTZ, "CAImageQueueSetFlags");
+    private static final long IQ_SET_SIZE = symbol(QUARTZ, "CAImageQueueSetSize");
+    private static final long IQ_REGISTER = symbol(QUARTZ, "CAImageQueueRegisterIOSurfaceBuffer");
+    private static final long IQ_DELETE = symbol(QUARTZ, "CAImageQueueDeleteBuffer");
+    private static final long IQ_COLLECT = symbol(QUARTZ, "CAImageQueueCollect");
+    private static final long IQ_DROP = symbol(QUARTZ, "CAImageQueueConsumeUnconsumedInRange");
+    private static final long IQ_INSERT = symbol(QUARTZ, "CAImageQueueInsertImage");
+    private static final long IQ_FLUSH = symbol(QUARTZ, "CAImageQueueFlush");
+    private static final long IQ_INVALIDATE = symbol(QUARTZ, "CAImageQueueInvalidate");
+    private static final FFICIF DROP_CIF = apiCreateCIF(ffi_type_pointer,
+            ffi_type_pointer, ffi_type_uint32, ffi_type_double, ffi_type_double);
+    private static final FFICIF INSERT_CIF = apiCreateCIF(ffi_type_uint8,
+            ffi_type_pointer, ffi_type_double, ffi_type_uint32, ffi_type_uint64,
+            ffi_type_uint32, ffi_type_pointer, ffi_type_pointer);
     private static final SharedLibrary VIDEO = framework("CoreVideo");
     private static volatile long vsyncs;
     private static volatile Thread pacing;
@@ -165,19 +183,79 @@ public final class Macos {
         invokePPPPV(layer, sel_getUid("setValue:forKey:"), bounds, string("frame"), SEND);
     }
 
-    static void commit(long layer, long surface) {
+    static void commit(long layer, long contents) {
         pooled(() -> {
             long transaction = objc_getClass("CATransaction");
             send(transaction, "begin");
             try {
                 set(transaction, "setDisableActions:", true);
-                resize(layer, send(layer, "superlayer"));
-                send(layer, "setContents:", surface);
-                set(layer, "setHidden:", surface == 0);
+                if (contents != 0) resize(layer, send(layer, "superlayer"));
+                send(layer, "setContents:", contents);
+                set(layer, "setHidden:", contents == 0);
             } finally {
                 send(transaction, "commit");
             }
         });
+    }
+
+    static long createQueue(int capacity) {
+        long queue = invokeP(0, 0, capacity, IQ_CREATE);
+        if (queue == 0) throw new IllegalStateException("CAImageQueueCreate failed");
+        invokePV(queue, 2, 2, IQ_SET_FLAGS);
+        return queue;
+    }
+
+    static void queueSize(long queue, int width, int height) {
+        invokePV(queue, width, height, IQ_SET_SIZE);
+    }
+
+    static long registerSurface(long queue, long surface) {
+        return invokePPJ(queue, surface, 0, IQ_REGISTER);
+    }
+
+    static void unregisterSurface(long queue, long buffer) {
+        invokePJV(queue, buffer, IQ_DELETE);
+    }
+
+    static void collectQueue(long queue) {
+        invokePI(queue, IQ_COLLECT);
+    }
+
+    static void flushQueue(long queue) {
+        invokePV(queue, IQ_FLUSH);
+    }
+
+    static void dropUnconsumed(long queue) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            var args = stack.pointers(
+                    memAddress(stack.pointers(queue)),
+                    memAddress(stack.ints(1)),
+                    memAddress(stack.doubles(Double.NEGATIVE_INFINITY)),
+                    memAddress(stack.doubles(Double.POSITIVE_INFINITY))
+            );
+            ffi_call(DROP_CIF, IQ_DROP, stack.calloc(8), args);
+        }
+        invokePI(queue, IQ_COLLECT);
+    }
+
+    static void enqueue(long queue, long buffer) {
+        if (invokePI(queue, IQ_COLLECT) == 0) dropUnconsumed(queue);
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            var args = stack.pointers(
+                    memAddress(stack.pointers(queue)),
+                    memAddress(stack.doubles(0.0)),
+                    memAddress(stack.ints(3)),
+                    memAddress(stack.longs(buffer)),
+                    memAddress(stack.ints(3)),
+                    memAddress(stack.pointers(0L)),
+                    memAddress(stack.pointers(0L)));
+            ffi_call(INSERT_CIF, IQ_INSERT, stack.calloc(8), args);
+        }
+    }
+
+    static void destroyQueue(long queue) {
+        invokePV(queue, IQ_INVALIDATE);
+        CFRelease(queue);
     }
 
     static void detach(long layer) {

@@ -57,7 +57,6 @@ public final class MacosPresenter implements GlPresenter {
         if (width <= 0 || height <= 0) throw new IllegalArgumentException("Invalid frame");
         int read = glGetInteger(GL_READ_FRAMEBUFFER_BINDING);
         int draw = glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
-        int rectangle = glGetInteger(0x84F6);
         boolean scissor = glIsEnabled(GL_SCISSOR_TEST);
         boolean srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
         try {
@@ -65,7 +64,7 @@ public final class MacosPresenter implements GlPresenter {
             if (this.width != width || this.height != height) resize(width, height);
             int next = pool.free(i -> true);
             if (next < 0) {
-                finish(submit());
+                if (strict) awaitGpu(submit());
                 return;
             }
             if (texture != 0) {
@@ -74,7 +73,6 @@ public final class MacosPresenter implements GlPresenter {
             }
             glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
             if (texture != 0) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
-            requireFramebuffer(GL_FRAMEBUFFER);
             glDisable(GL_SCISSOR_TEST);
             glDisable(GL_FRAMEBUFFER_SRGB);
             if (!Macos.CONTENTS_OPAQUE) {
@@ -89,13 +87,17 @@ public final class MacosPresenter implements GlPresenter {
             }
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffers[next]);
             glBlitFramebuffer(0, 0, width, height, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            long frame = submit();
-            pool.show(next);
-            finish(frame);
+            if (strict) {
+                long frame = submit();
+                pool.show(next);
+                awaitGpu(frame);
+            } else {
+                glFlush();
+                pool.show(next);
+            }
         } finally {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
-            glBindTexture(0x84F5, rectangle);
             if (scissor) glEnable(GL_SCISSOR_TEST);
             if (srgb) glEnable(GL_FRAMEBUFFER_SRGB);
         }
@@ -155,11 +157,6 @@ public final class MacosPresenter implements GlPresenter {
         return sorted[sorted.length / 2];
     }
 
-    private void finish(long sync) {
-        if (strict) awaitGpu(sync);
-        else glDeleteSync(sync);
-    }
-
     @Override
     public void idle(long nanos) {
         idle += nanos;
@@ -187,7 +184,6 @@ public final class MacosPresenter implements GlPresenter {
         Macos.pace(window);
         idle += System.nanoTime() - start;
     }
-
     @Override
     public void hide() {
         checkContext();
@@ -199,6 +195,7 @@ public final class MacosPresenter implements GlPresenter {
         releaseSurfaces();
         this.width = width;
         this.height = height;
+        int rectangle = glGetInteger(0x84F6);
         try {
             pool.allocate(width, height);
             for (int i = 0; i < MacosSurfacePool.SIZE; i++) {
@@ -215,6 +212,8 @@ public final class MacosPresenter implements GlPresenter {
             releaseSurfaces();
             this.width = this.height = 0;
             throw failure;
+        } finally {
+            glBindTexture(0x84F5, rectangle);
         }
     }
 
