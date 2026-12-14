@@ -52,9 +52,9 @@ public final class Macos {
     private static final long IQ_INSERT = symbol(QUARTZ, "CAImageQueueInsertImage");
     private static final long IQ_FLUSH = symbol(QUARTZ, "CAImageQueueFlush");
     private static final long IQ_INVALIDATE = symbol(QUARTZ, "CAImageQueueInvalidate");
-    private static final FFICIF DROP_CIF = apiCreateCIF(ffi_type_pointer,
+    private static final FFICIF DROP_CIF = apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_pointer,
             ffi_type_pointer, ffi_type_uint32, ffi_type_double, ffi_type_double);
-    private static final FFICIF INSERT_CIF = apiCreateCIF(ffi_type_uint8,
+    private static final FFICIF INSERT_CIF = apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_uint8,
             ffi_type_pointer, ffi_type_double, ffi_type_uint32, ffi_type_uint64,
             ffi_type_uint32, ffi_type_pointer, ffi_type_pointer);
     private static final SharedLibrary VIDEO = framework("CoreVideo");
@@ -169,7 +169,7 @@ public final class Macos {
             set(layer, "setOpaque:", true);
             if (CONTENTS_OPAQUE) set(layer, "setContentsOpaque:", true);
             set(layer, "setHidden:", true);
-            invokePPV(layer, sel_getUid("setAutoresizingMask:"), 18L, SEND);
+            invokePPV(layer, sel_getUid("setAutoresizingMask:"), 18L, SEND); // 18 = kCALayerWidthSizable | kCALayerHeightSizable
             zPosition(layer, 1);
             resize(layer, parent);
             send(parent, "addSublayer:", layer);
@@ -199,7 +199,7 @@ public final class Macos {
     }
 
     static long createQueue(int capacity) {
-        long queue = invokeP(0, 0, capacity, IQ_CREATE);
+        long queue = invokePPPP(0, 0, capacity, IQ_CREATE);
         if (queue == 0) throw new IllegalStateException("CAImageQueueCreate failed");
         invokePV(queue, 2, 2, IQ_SET_FLAGS);
         return queue;
@@ -308,7 +308,7 @@ public final class Macos {
         Callback.Descriptor DESCRIPTOR = descriptor();
 
         private static Callback.Descriptor descriptor() {
-            return Macos.descriptor(DispatchFunction.class, MethodHandles.lookup(), apiCreateCIF(ffi_type_void, ffi_type_pointer));
+            return Macos.descriptor(DispatchFunction.class, MethodHandles.lookup(), apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_void, ffi_type_pointer));
         }
 
         @Override
@@ -337,7 +337,7 @@ public final class Macos {
     @FunctionalInterface
     private interface DisplayLinkFunction extends CallbackI {
         Callback.Descriptor DESCRIPTOR = Macos.descriptor(DisplayLinkFunction.class, MethodHandles.lookup(),
-                apiCreateCIF(ffi_type_sint32, ffi_type_pointer, ffi_type_pointer, ffi_type_pointer, ffi_type_uint64, ffi_type_pointer, ffi_type_pointer));
+                apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_sint32, ffi_type_pointer, ffi_type_pointer, ffi_type_pointer, ffi_type_uint64, ffi_type_pointer, ffi_type_pointer));
 
         @Override
         default Callback.Descriptor getDescriptor() {
