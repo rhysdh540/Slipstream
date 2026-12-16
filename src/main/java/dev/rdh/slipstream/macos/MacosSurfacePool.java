@@ -1,5 +1,6 @@
 package dev.rdh.slipstream.macos;
 
+import java.util.Arrays;
 import java.util.function.IntPredicate;
 
 final class MacosSurfacePool {
@@ -9,6 +10,8 @@ final class MacosSurfacePool {
     private final long layer, queue;
     private final MacosHud hud;
     private int shown = -1;
+    private final boolean[] pending = new boolean[SIZE];
+    private int waiting;
 
     MacosSurfacePool(long window) {
         long queue = 0, layer = 0;
@@ -34,7 +37,7 @@ final class MacosSurfacePool {
         if (Macos.HUD) hud.resize(width, height);
     }
 
-    int free(IntPredicate ready) {
+    synchronized int free(IntPredicate ready) {
         Macos.collectQueue(queue);
         int index = findFree(ready);
         if (index < 0) {
@@ -47,19 +50,60 @@ final class MacosSurfacePool {
     private int findFree(IntPredicate ready) {
         for (int offset = 1; offset <= SIZE; offset++) {
             int i = (shown + offset) % SIZE;
-            if (i != shown && ready.test(i) && !Macos.inUse(surfaces[i])) return i;
+            if (i != shown && !pending[i] && ready.test(i) && !Macos.inUse(surfaces[i])) return i;
         }
         return -1;
     }
 
     void show(int index) {
-        Macos.enqueue(queue, buffers[index]);
+        synchronized (this) {
+            Macos.enqueue(queue, buffers[index]);
+        }
+        begin(index);
+    }
+
+    void showLater(int index) {
+        synchronized (this) {
+            pending[index] = true;
+            waiting++;
+        }
+        begin(index);
+    }
+
+    private void begin(int index) {
         if (shown < 0) Macos.commit(layer, queue);
         if (Macos.HUD) hud.present();
         shown = index;
     }
 
+    synchronized void enqueue(int index) {
+        if (!pending[index]) return;
+        if (buffers[index] != 0) Macos.enqueue(queue, buffers[index]);
+        pending[index] = false;
+        waiting--;
+        notifyAll();
+    }
+
+    synchronized void settle() {
+        long deadline = System.nanoTime() + 1_000_000_000L;
+        while (waiting > 0) {
+            long left = deadline - System.nanoTime();
+            if (left <= 0) {
+                Arrays.fill(pending, false);
+                waiting = 0;
+                return;
+            }
+            try {
+                wait(left / 1_000_000L + 1);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+    }
+
     void hide() {
+        settle();
         if (shown < 0) return; // already hidden
         Macos.commit(layer, 0);
         Macos.flushQueue(queue);
@@ -68,6 +112,7 @@ final class MacosSurfacePool {
     }
 
     void release() {
+        settle();
         for (int i = 0; i < SIZE; i++) {
             if (buffers[i] != 0) Macos.unregisterSurface(queue, buffers[i]);
             buffers[i] = 0;

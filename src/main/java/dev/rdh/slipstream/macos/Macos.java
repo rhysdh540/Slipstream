@@ -1,5 +1,6 @@
 package dev.rdh.slipstream.macos;
 
+import org.lwjgl.opengl.GL;
 import org.lwjgl.system.Callback;
 import org.lwjgl.system.CallbackI;
 import org.lwjgl.system.Library;
@@ -10,6 +11,7 @@ import org.lwjgl.system.libffi.FFICIF;
 import java.lang.invoke.MethodHandles;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
 
 import static org.lwjgl.glfw.GLFWNativeCocoa.glfwGetCocoaWindow;
 import static org.lwjgl.sdl.SDLProperties.SDL_GetPointerProperty;
@@ -414,6 +416,27 @@ public final class Macos {
             pacing = null;
         }
         paced = vsyncs;
+    }
+
+    static long scheduledFlush() {
+        try {
+            return GL.getFunctionProvider().getFunctionAddress("glScheduledFlushRDH");
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    static boolean scheduleFlush(long function, long callback, long user) {
+        return invokePPZ(callback, user, function);
+    }
+
+    static long callback(LongConsumer action) {
+        DispatchFunction function = action::accept;
+        return function.address();
+    }
+
+    static void free(long callback) {
+        Callback.free(callback);
     }
 
     static void pooled(Runnable action) {

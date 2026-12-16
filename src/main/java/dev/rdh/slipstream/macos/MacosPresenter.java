@@ -21,6 +21,8 @@ public final class MacosPresenter implements GlPresenter {
     private final ByteBuffer mask = BufferUtils.createByteBuffer(4);
     private final float[] clear = new float[4];
     private boolean closed;
+    private long scheduled;
+    private final long flushed;
 
     // based off vibes
     private static final long STRICT_ABOVE = 8_300_000L, OVERLAP_BELOW = 5_000_000L;
@@ -38,6 +40,8 @@ public final class MacosPresenter implements GlPresenter {
         if (context == 0) throw new IllegalStateException("No current OpenGL context");
         this.window = window;
         pool = new MacosSurfacePool(window);
+        scheduled = Macos.scheduledFlush();
+        flushed = scheduled == 0 ? 0 : Macos.callback(index -> pool.enqueue((int) index));
     }
 
     @Override
@@ -85,12 +89,18 @@ public final class MacosPresenter implements GlPresenter {
                 glColorMask(mask.get(0) != 0, mask.get(1) != 0, mask.get(2) != 0, mask.get(3) != 0);
                 glClearColor(clear[0], clear[1], clear[2], clear[3]);
             }
+            boolean later = !strict && scheduled != 0 && Macos.scheduleFlush(scheduled, flushed, next);
+            if (!strict && scheduled != 0 && !later) scheduled = 0;
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffers[next]);
             glBlitFramebuffer(0, 0, width, height, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
             if (strict) {
                 long frame = submit();
                 pool.show(next);
                 awaitGpu(frame);
+            } else if (later) {
+                // callback can run before glFlush returns, so mark the surface as pending beforehand
+                pool.showLater(next);
+                glFlush();
             } else {
                 glFlush();
                 pool.show(next);
@@ -246,6 +256,7 @@ public final class MacosPresenter implements GlPresenter {
         Macos.stopDisplayLink();
         releaseSurfaces();
         pool.close();
+        if (flushed != 0) Macos.free(flushed);
         if (sourceFramebuffer != 0) glDeleteFramebuffers(sourceFramebuffer);
         closed = true;
     }
