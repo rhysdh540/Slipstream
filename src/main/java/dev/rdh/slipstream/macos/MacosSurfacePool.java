@@ -7,13 +7,16 @@ final class MacosSurfacePool {
     static final int SIZE = 3;
     final long[] surfaces = new long[SIZE];
     private final long[] buffers = new long[SIZE];
-    private final long layer, queue;
+    private final long layer, queue, released;
+    private final long[] since = new long[SIZE];
     private final MacosHud hud;
     private int shown = -1;
     private final boolean[] pending = new boolean[SIZE];
     private int waiting;
 
-    MacosSurfacePool(long window) {
+    /** @param released {@link Macos#releaseCallback} */
+    MacosSurfacePool(long window, long released) {
+        this.released = released;
         long queue = 0, layer = 0;
         try {
             queue = Macos.createQueue(SIZE);
@@ -57,7 +60,7 @@ final class MacosSurfacePool {
 
     void show(int index) {
         synchronized (this) {
-            Macos.enqueue(queue, buffers[index]);
+            Macos.enqueue(queue, buffers[index], released, Macos.hostTime());
         }
         begin(index);
     }
@@ -65,6 +68,7 @@ final class MacosSurfacePool {
     void showLater(int index) {
         synchronized (this) {
             pending[index] = true;
+            since[index] = Macos.hostTime();
             waiting++;
         }
         begin(index);
@@ -78,7 +82,7 @@ final class MacosSurfacePool {
 
     synchronized void enqueue(int index) {
         if (!pending[index]) return;
-        if (buffers[index] != 0) Macos.enqueue(queue, buffers[index]);
+        if (buffers[index] != 0) Macos.enqueue(queue, buffers[index], released, since[index]);
         pending[index] = false;
         waiting--;
         notifyAll();

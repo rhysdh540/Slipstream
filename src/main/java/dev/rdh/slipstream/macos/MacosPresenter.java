@@ -4,7 +4,7 @@ import dev.rdh.slipstream.GlPresenter;
 import org.lwjgl.BufferUtils;
 
 import java.nio.ByteBuffer;
-import java.util.Arrays;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.lwjgl.opengl.GL11.*;
 import static org.lwjgl.opengl.GL30.*;
@@ -24,22 +24,37 @@ public final class MacosPresenter implements GlPresenter {
     private long scheduled;
     private final long flushed;
 
-    // based off vibes
-    private static final long STRICT_ABOVE = 8_300_000L, OVERLAP_BELOW = 5_000_000L;
-    private static final double MAX_STRICT_COST = 1.1;
-    private static final int SETTLE = 8, TRIAL = 32;
-    private static final long FIRST_RETRY = 2_000_000_000L, LAST_RETRY = 16_000_000_000L;
-    private boolean strict = true, trial;
-    private int sinceSwitch, strictCount, overlapCount;
-    private long lastFrame, idle, work, retryAt, retryDelay = FIRST_RETRY;
-    private final long[] strictFrames = new long[TRIAL - SETTLE], overlapFrames = new long[TRIAL - SETTLE];
+    private static final boolean DEBUG = Boolean.getBoolean("slipstream.debugPacing");
+    // overlap by default. strict while a frame sits in overlap's queue, strict showed frames sooner than that the last
+    // time it ran, and waiting out the GPU wouldn't miss a refresh. back to overlap once strict misses a refresh or stops
+    // showing frames sooner than overlap did
+    private static final int SETTLE = 8, SAMPLES = 16, HOLD = 32;
+    private boolean strict, queued;
+    private int settled, samples, held;
+    // cpu: busy time without GPU waits; wait: how long the GPU runs on after submit
+    private long lastFrame, idle, waited, interval, cpu, wait;
+    // overlap measures the wait with one fence at a time, polled while pacing and at the next frame. only while frames
+    // queue up, the one time overlap needs it: a fence a frame costs about 0.7ms of frame time p95
+    private long fence, fencedAt;
+    private final long released;
+    private volatile long refresh;
+    private final long[] fresh = new long[16];
+    private int freshCount; // guarded by fresh
+    // latency: the current mode's, since it settled; the others: each mode's when it was last left
+    private long latency, strictLatency, overlapLatency;
 
     public MacosPresenter(long window) {
         if (window == 0) throw new IllegalArgumentException("Missing Cocoa window");
         context = Macos.currentContext();
         if (context == 0) throw new IllegalStateException("No current OpenGL context");
         this.window = window;
-        pool = new MacosSurfacePool(window);
+        released = Macos.releaseCallback(this::displayed);
+        try {
+            pool = new MacosSurfacePool(window, released);
+        } catch (RuntimeException | Error failure) {
+            Macos.free(released);
+            throw failure;
+        }
         scheduled = Macos.scheduledFlush();
         flushed = scheduled == 0 ? 0 : Macos.callback(index -> pool.enqueue((int) index));
     }
@@ -68,7 +83,7 @@ public final class MacosPresenter implements GlPresenter {
             if (this.width != width || this.height != height) resize(width, height);
             int next = pool.free(i -> true);
             if (next < 0) {
-                if (strict) awaitGpu(submit());
+                if (strict) awaitGpuTimed(submit());
                 return;
             }
             if (texture != 0) {
@@ -96,12 +111,14 @@ public final class MacosPresenter implements GlPresenter {
             if (strict) {
                 long frame = submit();
                 pool.show(next);
-                awaitGpu(frame);
+                awaitGpuTimed(frame);
             } else if (later) {
+                if (queued) fence();
                 // callback can run before glFlush returns, so mark the surface as pending beforehand
                 pool.showLater(next);
                 glFlush();
             } else {
+                if (queued) fence();
                 glFlush();
                 pool.show(next);
             }
@@ -116,55 +133,68 @@ public final class MacosPresenter implements GlPresenter {
     private void measure() {
         long now = System.nanoTime();
         if (lastFrame != 0) {
-            long frame = Math.max(0, now - lastFrame - idle);
-            // exponential average over 8 frames, so slow frame rates react more slowly in time
-            work = work == 0 ? frame : work + (frame - work) / 8;
-            decide(now, frame);
+            // exponential averages over 8 frames
+            interval = average(interval, now - lastFrame);
+            cpu = average(cpu, Math.max(0, now - lastFrame - idle - waited));
+            pollFence();
+            decide();
         }
         lastFrame = now;
-        idle = 0;
+        idle = waited = 0;
     }
 
-    private void decide(long now, long frame) {
-        if (work < OVERLAP_BELOW) {
-            if (strict) switchTo(false);
-            strictCount = overlapCount = 0;
-            trial = false;
-            retryDelay = FIRST_RETRY;
+    private static long average(long average, long sample) {
+        return average == 0 ? sample : average + (sample - average) / 8;
+    }
+
+    // runs on whichever thread collects the image queue
+    private void displayed(long latency, long refresh) {
+        synchronized (fresh) {
+            if (freshCount < fresh.length) fresh[freshCount++] = latency;
+        }
+        this.refresh = refresh;
+    }
+
+    private void decide() {
+        if (settled < Integer.MAX_VALUE) settled++;
+        synchronized (fresh) {
+            // feedback arrives a few frames late, so the first frames after a switch may belong to the other mode
+            for (int i = 0; i < freshCount && settled > SETTLE; i++) {
+                latency = average(latency, fresh[i]);
+                if (samples < SAMPLES) samples++;
+            }
+            freshCount = 0;
+        }
+        long refresh = this.refresh;
+        if (refresh == 0 || samples < SAMPLES) return;
+        boolean costs = refreshes(cpu + wait, refresh) > refreshes(cpu, refresh);
+        long margin = refresh / 4;
+        if (strict) {
+            if (costs || latency + margin >= overlapLatency) {
+                strictLatency = latency;
+                switchTo(false);
+            }
             return;
         }
-        if (!strict && strictCount == 0 && work <= STRICT_ABOVE) return;
-        if (++sinceSwitch > SETTLE) {
-            if (strict) strictFrames[strictCount++ % strictFrames.length] = frame;
-            else overlapFrames[overlapCount++ % overlapFrames.length] = frame;
+        // more than the frame's own GPU time and the wait for a vblank: a whole frame is sitting in the queue
+        queued = latency > interval + refresh && (strictLatency == 0 || latency > strictLatency + margin);
+        held = queued && !costs ? held + 1 : 0;
+        if (held >= HOLD) {
+            overlapLatency = latency;
+            switchTo(true);
         }
-        if (sinceSwitch < TRIAL) return;
-        if (trial) {
-            trial = false;
-            boolean wantStrict = strictCount == 0 || overlapCount == 0 ? strict
-                    : median(strictFrames, strictCount) <= median(overlapFrames, overlapCount) * MAX_STRICT_COST;
-            if (wantStrict != strict) switchTo(wantStrict);
-            retryAt = now + retryDelay;
-            retryDelay = Math.min(retryDelay * 2, LAST_RETRY);
-            return;
-        }
-        if (now >= retryAt || (strict ? overlapCount : strictCount) == 0) {
-            if (strict) overlapCount = 0;
-            else strictCount = 0;
-            switchTo(!strict);
-            trial = true;
-        }
+    }
+
+    private static long refreshes(long nanos, long refresh) {
+        return (nanos + refresh - 1) / refresh;
     }
 
     private void switchTo(boolean strict) {
+        if (DEBUG) System.out.printf("[Slipstream] -> %s: interval %.2fms, cpu %.2fms, gpu wait %.2fms, latency %.2fms, refresh %.2fms%n",
+                strict ? "strict" : "overlap", interval / 1e6, cpu / 1e6, wait / 1e6, latency / 1e6, refresh / 1e6);
         this.strict = strict;
-        sinceSwitch = 0;
-    }
-
-    private static long median(long[] frames, int count) {
-        long[] sorted = Arrays.copyOf(frames, Math.min(count, frames.length));
-        Arrays.sort(sorted);
-        return sorted[sorted.length / 2];
+        latency = settled = samples = held = 0;
+        queued = false;
     }
 
     @Override
@@ -178,20 +208,46 @@ public final class MacosPresenter implements GlPresenter {
         return sync;
     }
 
-    private static void awaitGpu(long sync) {
+    private void awaitGpuTimed(long sync) {
         if (sync == 0) throw new IllegalStateException("glFenceSync failed");
-        int result = glClientWaitSync(sync, 0, 1_000_000_000L);
+        long start = System.nanoTime();
+        // polled: a blocking wait wakes up to a millisecond late, which strict pays every frame
+        int result;
+        while ((result = glClientWaitSync(sync, 0, 0)) == GL_TIMEOUT_EXPIRED && System.nanoTime() - start < 1_000_000_000L) {
+            LockSupport.parkNanos(25_000);
+        }
         glDeleteSync(sync);
         if (result == GL_WAIT_FAILED) {
             throw new IllegalStateException("glClientWaitSync failed: 0x" + Integer.toHexString(glGetError()));
         }
+        long elapsed = System.nanoTime() - start;
+        waited += elapsed;
+        wait = average(wait, elapsed);
+    }
+
+    private void fence() {
+        if (fence != 0) return;
+        fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        fencedAt = System.nanoTime();
+    }
+
+    // note: without pacing this is only checked at the next frame, so the wait reads up to a frame long
+    // that only makes strict look costlier
+    private boolean pollFence() {
+        if (fence == 0) return true;
+        int result = glClientWaitSync(fence, 0, 0);
+        if (result == GL_TIMEOUT_EXPIRED) return false;
+        if (result != GL_WAIT_FAILED) wait = average(wait, System.nanoTime() - fencedAt);
+        glDeleteSync(fence);
+        fence = 0;
+        return true;
     }
 
     @Override
     public void pace() {
         checkContext();
         long start = System.nanoTime();
-        Macos.pace(window);
+        Macos.pace(window, this::pollFence);
         idle += System.nanoTime() - start;
     }
     @Override
@@ -257,6 +313,8 @@ public final class MacosPresenter implements GlPresenter {
         releaseSurfaces();
         pool.close();
         if (flushed != 0) Macos.free(flushed);
+        Macos.free(released);
+        if (fence != 0) glDeleteSync(fence);
         if (sourceFramebuffer != 0) glDeleteFramebuffers(sourceFramebuffer);
         closed = true;
     }

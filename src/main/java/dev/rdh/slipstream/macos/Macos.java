@@ -10,6 +10,7 @@ import org.lwjgl.system.libffi.FFICIF;
 
 import java.lang.invoke.MethodHandles;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 
@@ -19,6 +20,9 @@ import static org.lwjgl.sdl.SDLVideo.*;
 import static org.lwjgl.system.JNI.*;
 import static org.lwjgl.system.MemoryUtil.memAddress;
 import static org.lwjgl.system.MemoryUtil.memGetAddress;
+import static org.lwjgl.system.MemoryUtil.memGetDouble;
+import static org.lwjgl.system.MemoryUtil.memGetInt;
+import static org.lwjgl.system.MemoryUtil.memGetLong;
 import static org.lwjgl.system.MemoryUtil.memPutLong;
 import static org.lwjgl.system.APIUtil.apiCreateCIF;
 import static org.lwjgl.system.libffi.LibFFI.*;
@@ -54,6 +58,17 @@ public final class Macos {
     private static final long IQ_INSERT = symbol(QUARTZ, "CAImageQueueInsertImage");
     private static final long IQ_FLUSH = symbol(QUARTZ, "CAImageQueueFlush");
     private static final long IQ_INVALIDATE = symbol(QUARTZ, "CAImageQueueInvalidate");
+    private static final long IQ_RELEASED = symbol(QUARTZ, "CAImageQueueGetReleasedImageInfo");
+    private static final long HOST_TIME = symbol(SYSTEM, "mach_absolute_time");
+    private static final long NUMER, DENOM;
+    static {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            var timebase = stack.ints(0, 0);
+            invokePI(memAddress(timebase), symbol(SYSTEM, "mach_timebase_info"));
+            NUMER = timebase.get(0);
+            DENOM = timebase.get(1);
+        }
+    }
     private static final FFICIF DROP_CIF = apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_pointer,
             ffi_type_pointer, ffi_type_uint32, ffi_type_double, ffi_type_double);
     private static final FFICIF INSERT_CIF = apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_uint8,
@@ -240,7 +255,49 @@ public final class Macos {
         invokePI(queue, IQ_COLLECT);
     }
 
-    static void enqueue(long queue, long buffer) {
+    static long hostTime() {
+        return invokeJ(HOST_TIME);
+    }
+
+    interface FrameListener {
+        void displayed(long latencyNanos, long refreshNanos);
+    }
+
+    static long releaseCallback(FrameListener listener) {
+        ReleaseFunction function = (kind, id, since) -> {
+            long info = invokeP(IQ_RELEASED);
+            if (info == 0) return;
+            int used = memGetInt(info); // refreshes the frame stayed on screen, 0 if it never made it
+            long shown = memGetLong(info + 0x18);
+            double refresh = memGetDouble(info + 0x20);
+            // just in case the private layout moved
+            if (used == 0 || shown < since || !(refresh > 0.004 && refresh < 0.05)) return;
+            listener.displayed((shown - since) * NUMER / DENOM, (long) (refresh * 1e9));
+        };
+        return function.address();
+    }
+
+    @FunctionalInterface
+    private interface ReleaseFunction extends CallbackI {
+        Callback.Descriptor DESCRIPTOR = Macos.descriptor(ReleaseFunction.class, MethodHandles.lookup(),
+                apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_void, ffi_type_uint32, ffi_type_uint64, ffi_type_pointer));
+
+        @Override
+        default Callback.Descriptor getDescriptor() {
+            return DESCRIPTOR;
+        }
+
+        // LWJGL 3.4 binds the native arguments straight to released(), older versions go through callback()
+        @Override
+        default void callback(long result, long arguments) {
+            released(memGetInt(memGetAddress(arguments)), memGetLong(memGetAddress(arguments + Long.BYTES)),
+                    memGetAddress(memGetAddress(arguments + 2L * Long.BYTES)));
+        }
+
+        void released(int kind, long id, long since);
+    }
+
+    static void enqueue(long queue, long buffer, long callback, long since) {
         if (invokePI(queue, IQ_COLLECT) == 0) dropUnconsumed(queue);
         try (MemoryStack stack = MemoryStack.stackPush()) {
             var args = stack.pointers(
@@ -249,8 +306,8 @@ public final class Macos {
                     memAddress(stack.ints(3)),
                     memAddress(stack.longs(buffer)),
                     memAddress(stack.ints(3)),
-                    memAddress(stack.pointers(0L)),
-                    memAddress(stack.pointers(0L)));
+                    memAddress(stack.pointers(callback)),
+                    memAddress(stack.pointers(callback == 0 ? 0L : since)));
             ffi_call(INSERT_CIF, IQ_INSERT, stack.calloc(8), args);
         }
     }
@@ -403,15 +460,19 @@ public final class Macos {
         screen = current;
     }
 
-    static void pace(long window) {
+    // poll runs while waiting, in short slices until it returns true; the vsync still wakes this thread right away
+    static void pace(long window, BooleanSupplier poll) {
         startDisplayLink();
         follow(window);
         if (vsyncs == paced) {
             pacing = Thread.currentThread();
             // a display link that stops ticking (cause the display is asleep) must not hang the game
             long deadline = System.nanoTime() + 50_000_000L;
+            boolean polling = true;
             while (vsyncs == paced && System.nanoTime() < deadline) {
-                LockSupport.parkNanos(deadline - System.nanoTime());
+                if (polling) polling = !poll.getAsBoolean();
+                long left = deadline - System.nanoTime();
+                LockSupport.parkNanos(polling ? Math.min(left, 25_000) : left);
             }
             pacing = null;
         }

@@ -27,7 +27,7 @@ public final class MacosVulkanPresenter implements VulkanPresenter {
             throw new UnsupportedOperationException("Unsupported IOSurface format: " + format);
         }
         try (MemoryStack stack = MemoryStack.stackPush()) {
-            pool = new MacosSurfacePool(window);
+            pool = new MacosSurfacePool(window, 0);
             pool.allocate(width, height);
             var result = stack.callocLong(1);
             var type = VkSemaphoreTypeCreateInfo.calloc(stack).sType$Default().semaphoreType(VK_SEMAPHORE_TYPE_TIMELINE);
