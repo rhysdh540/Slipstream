@@ -1,8 +1,9 @@
 package dev.rdh.slipstream.macos;
 
 import org.lwjgl.opengl.GL;
+import dev.rdh.slipstream.macos.Lwjgl34.NativeCallback;
+
 import org.lwjgl.system.Callback;
-import org.lwjgl.system.CallbackI;
 import org.lwjgl.system.Library;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.SharedLibrary;
@@ -15,8 +16,6 @@ import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 
 import static org.lwjgl.glfw.GLFWNativeCocoa.glfwGetCocoaWindow;
-import static org.lwjgl.sdl.SDLProperties.SDL_GetPointerProperty;
-import static org.lwjgl.sdl.SDLVideo.*;
 import static org.lwjgl.system.JNI.*;
 import static org.lwjgl.system.MemoryUtil.memAddress;
 import static org.lwjgl.system.MemoryUtil.memGetAddress;
@@ -169,7 +168,7 @@ public final class Macos {
 
     public static long cocoaWindow(long window, boolean sdl) {
 		if(sdl) {
-            return SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, 0);
+            return Lwjgl34.sdlCocoaWindow(window);
         } else {
             return glfwGetCocoaWindow(window);
         }
@@ -278,13 +277,17 @@ public final class Macos {
     }
 
     @FunctionalInterface
-    private interface ReleaseFunction extends CallbackI {
-        Callback.Descriptor DESCRIPTOR = Macos.descriptor(ReleaseFunction.class, MethodHandles.lookup(),
-                apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_void, ffi_type_uint32, ffi_type_uint64, ffi_type_pointer));
+    private interface ReleaseFunction extends NativeCallback {
+        FFICIF CIF = apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_void, ffi_type_uint32, ffi_type_uint64, ffi_type_pointer);
 
         @Override
-        default Callback.Descriptor getDescriptor() {
-            return DESCRIPTOR;
+        default FFICIF getCallInterface() {
+            return CIF;
+        }
+
+        @Override
+        default MethodHandles.Lookup lookup() {
+            return MethodHandles.lookup();
         }
 
         // LWJGL 3.4 binds the native arguments straight to released(), older versions go through callback()
@@ -363,16 +366,17 @@ public final class Macos {
     }
 
     @FunctionalInterface
-    private interface DispatchFunction extends CallbackI {
-        Callback.Descriptor DESCRIPTOR = descriptor();
+    private interface DispatchFunction extends NativeCallback {
+        FFICIF CIF = apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_void, ffi_type_pointer);
 
-        private static Callback.Descriptor descriptor() {
-            return Macos.descriptor(DispatchFunction.class, MethodHandles.lookup(), apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_void, ffi_type_pointer));
+        @Override
+        default FFICIF getCallInterface() {
+            return CIF;
         }
 
         @Override
-        default Callback.Descriptor getDescriptor() {
-            return DESCRIPTOR;
+        default MethodHandles.Lookup lookup() {
+            return MethodHandles.lookup();
         }
 
         @Override
@@ -383,24 +387,18 @@ public final class Macos {
         void invoke(long context);
     }
 
-    private static Callback.Descriptor descriptor(Class<?> type, MethodHandles.Lookup lookup, FFICIF cif) {
-        var constructor = Callback.Descriptor.class.getConstructors()[0];
-        try {
-            return (Callback.Descriptor) constructor.newInstance(constructor.getParameterCount() == 2
-                    ? new Object[]{lookup, cif} : new Object[]{type, lookup, cif});
-        } catch (ReflectiveOperationException failure) {
-            throw new IllegalStateException("Could not bind a native callback", failure);
-        }
-    }
-
     @FunctionalInterface
-    private interface DisplayLinkFunction extends CallbackI {
-        Callback.Descriptor DESCRIPTOR = Macos.descriptor(DisplayLinkFunction.class, MethodHandles.lookup(),
-                apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_sint32, ffi_type_pointer, ffi_type_pointer, ffi_type_pointer, ffi_type_uint64, ffi_type_pointer, ffi_type_pointer));
+    private interface DisplayLinkFunction extends NativeCallback {
+        FFICIF CIF = apiCreateCIF(FFI_DEFAULT_ABI, ffi_type_sint32, ffi_type_pointer, ffi_type_pointer, ffi_type_pointer, ffi_type_uint64, ffi_type_pointer, ffi_type_pointer);
 
         @Override
-        default Callback.Descriptor getDescriptor() {
-            return DESCRIPTOR;
+        default FFICIF getCallInterface() {
+            return CIF;
+        }
+
+        @Override
+        default MethodHandles.Lookup lookup() {
+            return MethodHandles.lookup();
         }
 
         @Override

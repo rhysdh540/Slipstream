@@ -7,7 +7,7 @@ plugins {
 
 allprojects {
     group = "dev.rdh"
-    version = "0.3.0"
+    version = "0.3.1"
     repositories {
         mavenCentral()
         maven("https://maven.fabricmc.net/")
@@ -31,6 +31,20 @@ dependencies {
     compileOnly("org.lwjgl:lwjgl-glfw")
     compileOnly("org.lwjgl:lwjgl-sdl:3.4.3") { isTransitive = false }
 }
+
+val lwjgl33: Configuration by configurations.creating
+dependencies {
+    lwjgl33(platform("org.lwjgl:lwjgl-bom:3.3.1"))
+    for (module in listOf("lwjgl", "lwjgl-opengl", "lwjgl-glfw")) lwjgl33("org.lwjgl:$module")
+    lwjgl33("org.lwjgl:lwjgl-vulkan:3.4.1")
+}
+val checkLwjgl33 = tasks.register<JavaCompile>("checkLwjgl33") {
+    source = sourceSets.main.get().java.matching { exclude("**/Lwjgl34.java") }
+    classpath = lwjgl33 + files(tasks.compileJava.flatMap { it.destinationDirectory })
+    destinationDirectory = layout.buildDirectory.dir("lwjgl33")
+    options.release = 17
+}
+tasks.classes { dependsOn(checkLwjgl33) }
 
 publishMods {
     changelog.set(providers.gradleProperty("changelog"))
