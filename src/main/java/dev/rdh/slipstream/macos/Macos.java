@@ -174,7 +174,8 @@ public final class Macos {
         }
 	}
 
-    static long attach(long window) {
+    /** @param bottomUp whether the first row of the contents is the bottom one */
+    static long attach(long window, boolean bottomUp) {
         long[] result = new long[1];
         onMain(() -> {
             long view = send(window, "contentView");
@@ -187,6 +188,10 @@ public final class Macos {
             set(layer, "setHidden:", true);
             invokePPV(layer, sel_getUid("setAutoresizingMask:"), 18L, SEND); // 18 = kCALayerWidthSizable | kCALayerHeightSizable
             zPosition(layer, 1);
+            if (bottomUp) {
+                long flip = invokePPP(objc_getClass("NSNumber"), sel_getUid("numberWithInt:"), -1, SEND);
+                invokePPPPV(layer, sel_getUid("setValue:forKeyPath:"), flip, string("transform.scale.y"), SEND);
+            }
             resize(layer, parent);
             send(parent, "addSublayer:", layer);
             result[0] = layer;

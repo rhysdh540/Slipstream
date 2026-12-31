@@ -52,15 +52,35 @@ public interface VulkanPresenter extends AutoCloseable {
 	    return null;
 	}
 
+    /**
+     * A presenter for a renderer that draws into the surfaces instead of copying to them, or null on other systems than macOS. The
+     * device needs VK_EXT_metal_objects and timeline semaphores. Frames are shown from another thread as soon as the GPU
+     * has finished them, so {@link #present} is not needed. {@link #acquire} may be called for the next frame right after
+     * {@link #submitted}, and never takes the surface of the newest frame before it was shown.
+     *
+     * @param framesInFlight submitted frames that the renderer lets the GPU work on at once
+     * @param bottomUp       whether the first row of the image is the bottom one, as in OpenGL
+     */
+    static VulkanPresenter createDirect(VkDevice device, long window, boolean sdl, int width, int height, int format,
+                                        int framesInFlight, boolean bottomUp) {
+        if (Platform.get() != Platform.MACOSX) return null;
+        return new MacosVulkanPresenter(device, Macos.cocoaWindow(window, sdl), width, height, format, framesInFlight, bottomUp);
+    }
+
+    /** Selects a surface to draw or copy into. False when all of them are busy. */
     boolean acquire();
 
     long image();
 
     long semaphore();
 
+    /** The value that the submission with the acquired image has to signal {@link #semaphore} with. */
     long submitted();
 
     void present();
+
+    /** Replaces the images. The GPU must be done with them. The last frame stays on screen until the next one. */
+    void resize(int width, int height);
 
     @Override void close();
 }

@@ -86,6 +86,10 @@ final class MacosHud {
             send(buffer, "presentDrawable:", drawable);
             send(buffer, "commit");
         });
+        show();
+    }
+
+    void show() {
         if (hidden) setHidden(false);
     }
 
